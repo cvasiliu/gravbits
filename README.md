@@ -87,6 +87,54 @@ and no GPU (the GPU only speeds up the gravity sums).
 
 The pretrained 2025–26 detectors lead the full benchmark by a wide margin.
 
+## Use it on your own telemetry
+
+1. **Export your metrics** as a csv: one row per time step at a fixed interval, one column
+   per metric, plus an optional timestamp column. It works best with 5–50 metrics that move
+   together, such as CPU, memory, disk, network and temperatures for one machine or cluster.
+2. **Choose a normal period** to learn from, e.g. one or two weeks without known incidents.
+   No labels are needed, but whatever happens in that period is what "normal" means.
+3. **Fit and score:**
+
+   ```sh
+   gravbits score metrics.csv --time-column timestamp --train-rows 60480 \
+     --save model.npz --out scores.csv            # 1 week at 10 s = 60,480 rows
+   gravbits score new.csv --time-column timestamp --load model.npz --out new-scores.csv
+   ```
+
+   Each output row has the step's `score` (surprise, in bits, trailing average over
+   `--smooth` rows), `alert` (0/1) and `top_channel` with `top_z`: the metric most above
+   its normal level, which is the explanation for an alert.
+4. **Read the alerts by their explanation.** "net at 4.6 σ" means the network reading is
+   the part of this moment the model finds strange, even when it is within its usual range
+   on its own.
+5. **Re-fit** after deploys, hardware changes or a new workload pattern, or on a schedule
+   (e.g. weekly). The model is frozen after fitting, which is what makes it good at
+   catching anomalies, so a genuinely new normal will alert until you re-fit.
+
+From Python:
+
+```python
+from gravbits import Detector
+
+det = Detector(smooth=100, quantile=0.999).fit(train)  # train: (rows, metrics) floats
+res = det.score(batch)       # call again with the next rows: the state carries over
+res.score, res.alert, res.top, res.top_z, res.parts   # parts: per-metric bits
+det.save("model.npz")        # plain numpy arrays, no pickle
+```
+
+**How the threshold is set.** The last 20% of the training rows (`calib`) are held out from
+learning and scored by the finished model. The alert threshold is the `quantile` (default
+0.999) of those scores. On held-out normal data in the tests, below 1% of steps alert.
+
+**What differs from the benchmark numbers.** Live scoring uses only the past: the byte scale
+comes from the training period (the benchmark's best setting used the whole series), and the
+average is trailing (the benchmark's was centred). Expect somewhat lower accuracy than the
+TSB-AD figures. Fixed-threshold alerting (false alarms per week) has not been benchmarked;
+try it on your own data with a few known incidents.
+
+**Cost.** About 0.6 ms per time step for 38 metrics on a laptop CPU, learning included.
+
 ## Use
 
 ```sh
@@ -109,10 +157,11 @@ Settings grid: `scripts/tsbad_grid.sh`, then `scripts/tsbad_best.py`.
 | `gravbits/gravity.py` | the gravitational field and wells (softened, screened mean shift), nearest-well lookup |
 | `gravbits/online.py` | the self-learning model: spawn, settle, merge, decay, prune |
 | `gravbits/codelength.py` | code lengths: well transitions and per-channel residual bytes |
+| `gravbits/detector.py` | `Detector`: fit a normal period, score live rows, threshold, explanation, save/load; csv in and out |
 | `gravbits/tsbad.py` | the TSB-AD adapter: bytes, scoring modes, comparison with published methods |
 | `gravbits/backend.py`, `cuda_backend.py` | force sums on the CPU (numpy) and the GPU (CuPy, fp64) |
 | `gravbits/sequence.py`, `generate.py`, `neural.py` | generation: context models and a GRU over well ids |
-| `gravbits/experiments.py`, `cli.py` | `gravbits demo / learn / anomaly / sample / seq / generate / bench / tsbad` |
+| `gravbits/experiments.py`, `cli.py` | `gravbits demo / score / learn / anomaly / sample / seq / generate / bench / tsbad` |
 | `gravbits/synthetic.py` | synthetic telemetry with known joint anomalies (demo and tests) |
 | `scripts/` | data download, settings grid and picker, the compression experiment |
 | `bench/` | the grouped Exathlon dev/test split |

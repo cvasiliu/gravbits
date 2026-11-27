@@ -42,6 +42,6 @@ and scores anomalies by that model's causal code length. The closest in spirit a
 compression-based detectors (Keogh 2007, Vreeken 2011) and streaming gravitational clustering
 (Binder 2017).
 
-**Origin of the idea:** the author's 2021 idea of decomposing data as a trajectory through a
-spawned universe; first coded in 2024 (a prime-colour experiment);
+**Origin of the idea:** the author's 2021 idea of treating data as matter in a small universe of
+its own and letting gravity work out what belongs together; a first attempt in 2024 failed;
 reworked into gravbits in 2026.

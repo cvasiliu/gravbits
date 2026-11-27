@@ -1,6 +1,7 @@
 """gravbits command line.
 
 ``gravbits demo``     find hidden joint anomalies in synthetic telemetry (AUC per mode).
+``gravbits score``    fit on a normal period of a csv, then score, alert and explain each row.
 ``gravbits learn``    stream files through the self-learning gravity model: bits/byte curve.
 ``gravbits anomaly``  hide FOREIGN segments in DATA, report detection AUC.
 ``gravbits sample``   learn from files, then generate bytes from the learned wells.
@@ -22,6 +23,7 @@ import numpy as np
 
 from gravbits.backend import get_backend
 from gravbits.bench import bench
+from gravbits.detector import Detector, read_csv, write_scores
 from gravbits.experiments import anomaly, auc, learn, windows
 from gravbits.generate import evaluate
 from gravbits.gravity import nearest
@@ -69,6 +71,15 @@ def main(argv: list[str] | None = None) -> int:
     bp.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
     bp.add_argument("--dim", type=int, default=8)
     bp.add_argument("--max-pairs", type=float, default=1e12, help="skip larger sizes")
+    sc = sub.add_parser("score", help="fit on the first rows of a csv (or load a model), score")
+    sc.add_argument("csv", type=Path, help="header row; one numeric column per metric")
+    sc.add_argument("--train-rows", type=int, help="fit on the first N rows, score the rest")
+    sc.add_argument("--load", type=Path, help="a model saved with --save: score every row")
+    sc.add_argument("--save", type=Path, help="write the fitted model here (.npz)")
+    sc.add_argument("--time-column", help="a non-numeric column to carry into the output")
+    sc.add_argument("--out", default="-", help="scores csv (default: stdout)")
+    sc.add_argument("--smooth", type=int, default=100, help="trailing average, in rows")
+    sc.add_argument("--quantile", type=float, default=0.999, help="alert threshold quantile")
     tb = sub.add_parser("tsbad", help="TSB-AD benchmark: VUS-PR vs ~40 published detectors")
     tb.add_argument("--repo", type=Path, required=True, help="TSB-AD checkout (metric code)")
     tb.add_argument("--data", type=Path, required=True, help="folder of TSB-AD-M csv files")
@@ -82,6 +93,8 @@ def main(argv: list[str] | None = None) -> int:
     tb.add_argument("--agg", choices=["sum", "zsum", "zmax"], default="sum")
     tb.add_argument("--norm", choices=["train", "all"], default="train")
     args = ap.parse_args(argv)
+    if args.cmd == "score":
+        return _score(ap, args)
     if args.cmd == "tsbad":
         return _tsbad(args)
     if args.cmd == "demo":
@@ -191,6 +204,36 @@ def _tsbad(args: argparse.Namespace) -> int:
     print(f"\nmean VUS-PR over {len(ours)} files ({args.list} {args.filter}), {hp.tag()}:")
     for rank, (name, v) in enumerate(compare(ours, table), 1):
         print(f"{rank:>3}  {name:<20} {v:.3f}{'   <- gravbits' if name == 'gravbits' else ''}")
+    return 0
+
+
+def _score(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    if (args.train_rows is None) == (args.load is None):
+        ap.error("give exactly one of --train-rows N or --load MODEL")
+    try:
+        names, times, data = read_csv(args.csv, args.time_column)
+    except (OSError, ValueError) as e:
+        ap.error(str(e))
+    if args.load is not None:
+        det, start = Detector.load(args.load), 0
+    else:
+        if not 0 < args.train_rows < len(data):
+            ap.error(
+                f"--train-rows must be between 1 and {len(data) - 1} (the file has {len(data)})"
+            )
+        det = Detector(smooth=args.smooth, quantile=args.quantile).fit(data[: args.train_rows])
+        start = args.train_rows
+    if args.save is not None:
+        det.save(args.save)
+    res = det.score(data[start:])
+    write_scores(args.out, res, names, times, start)
+    top = np.bincount(res.top[res.alert], minlength=len(names))
+    worst = f", most often {names[int(top.argmax())]}" if res.alert.any() else ""
+    print(
+        f"gravbits: {len(res.score)} rows scored, {int(res.alert.sum())} alerts "
+        f"(threshold {det.threshold:.2f} bits){worst}",
+        file=sys.stderr,
+    )
     return 0
 
 
