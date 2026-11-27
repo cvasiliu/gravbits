@@ -9,7 +9,8 @@ transmitted) and then *learns* from it:
   3. let every well fall in the combined field of the new batch plus the wells' own
      remembered mass (a few mean-shift steps), then merge wells that met;
   4. masses decay by ``decay`` per vector seen and gain the vectors they own; past
-     ``k_max`` the lightest wells are dropped.
+     ``k_max`` the lightest wells are dropped. ``k_max=0`` has no cap: a well is dropped only
+     once its decayed mass falls below ``min_mass``, so the data alone sets the count.
 Learned statistics (well-to-well transitions, per-well residual bytes) follow wells
 through merges and pruning via ``remap``. No labels anywhere: the only signal is the data.
 """
@@ -28,7 +29,8 @@ from gravbits.gravity import gravity, merge, nearest
 @dataclass
 class OnlineGravity:
     dim: int
-    k_max: int = 256
+    k_max: int = 256  # 0 = no cap (prune by fading below min_mass instead)
+    min_mass: float = 0.5  # uncapped only: a well that faded below half a visit is dropped
     softening: float = 0.05
     screen: float = 0.25
     decay: float = 0.9999
@@ -42,8 +44,8 @@ class OnlineGravity:
     steps: int = field(init=False, default=0)
 
     def __post_init__(self) -> None:
-        if self.dim < 1 or self.k_max < 1:
-            raise ValueError(f"dim and k_max must be >= 1, got {self.dim}, {self.k_max}")
+        if self.dim < 1 or self.k_max < 0:
+            raise ValueError(f"need dim >= 1 and k_max >= 0, got {self.dim}, {self.k_max}")
         self.centres = np.zeros((0, self.dim))
         self.mass = np.zeros(0)
         self.model = WellModel(self.dim)
@@ -88,7 +90,7 @@ class OnlineGravity:
         else:
             novel = x
         if len(novel):
-            free = max(self.k_max - n_old, 8)
+            free = max(self.k_max - n_old, 8) if self.k_max else len(novel)
             seeds = gravity(novel, free, seed=self.seed + self.steps, backend=self.backend)
             self.centres = np.vstack([self.centres, seeds])
             self.mass = np.concatenate([self.mass, np.zeros(len(seeds))])
@@ -104,7 +106,11 @@ class OnlineGravity:
         target = nearest(moved, merged)  # old well -> surviving well
         mass: np.ndarray = np.bincount(target, weights=self.mass, minlength=len(merged))
         mass = mass * self.decay ** len(x) + np.bincount(nearest(x, merged), minlength=len(merged))
-        keep = np.argsort(-mass, kind="stable")[: self.k_max]
+        order = np.argsort(-mass, kind="stable")
+        if self.k_max:
+            keep = order[: self.k_max]
+        else:  # uncapped: keep every well that has not faded (and never zero wells)
+            keep = order[: max(1, int((mass >= self.min_mass).sum()))]
         new_pos = np.full(len(merged), -1)
         new_pos[keep] = np.arange(len(keep))
         self.model.remap(new_pos[target[:n_old]], len(keep))  # spawned wells start empty

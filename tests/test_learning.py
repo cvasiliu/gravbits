@@ -61,7 +61,7 @@ def test_deterministic_rerun_and_capped_wells():
 
 
 def test_invalid_inputs_fail_loudly():
-    with pytest.raises(ValueError, match="dim and k_max"):
+    with pytest.raises(ValueError, match="dim >= 1 and k_max >= 0"):
         OnlineGravity(0)
     with pytest.raises(ValueError, match="batch"):
         OnlineGravity(3).step(np.zeros((5, 4)))

@@ -8,7 +8,7 @@ combination of values never seen together, is expensive to code, and that is the
 ```sh
 uv sync --extra bench
 uv run gravbits tsbad --repo <TSB-AD checkout> --data <TSB-AD-M folder> --list TSB-AD-M-Eva \
-  --mode trained --norm all --agg sum --smooth 100 --jobs 8 --out results/m.csv
+  --mode trained --norm all --agg sum --smooth 100 --k-max 8 --jobs 8 --out results/m.csv
 ```
 
 ## How it works
@@ -47,8 +47,13 @@ stream.
 
 ## Related work
 
-The parts are known; no method combining them turned up in a literature search (details and
-links in `docs/SOURCES.md`):
+The principle is known, and so are the parts (details and links in `docs/SOURCES.md`):
+- **States + transitions + likelihood as the anomaly score:** hidden Markov models; switching
+  vector-autoregressive models (Melnyk et al. 2016), which also predict each signal from its
+  past given the mode; a US patent (10489716) pairing k-means operating states with transition
+  matrices on sensor data.
+- **Compression and code length as surprise:** Keogh et al. 2007; GrammarViz (Senin et al.
+  2015); atypicality (Sabeti and Høst-Madsen 2019).
 - **Gravitational clustering:** Wright 1977; Gómez et al. 2003; streaming gravitational
   clustering, Binder, Muma and Zoubir 2017.
 - **Potential-field ("data field") clustering:** Wang, Gan, Li and Li 2011.
@@ -59,24 +64,29 @@ links in `docs/SOURCES.md`):
 - **Mean shift:** Fukunaga and Hostetler 1975; Comaniciu and Meer 2002. gravbits's settling is a
   mean shift whose kernel is the gravitational potential.
 
-What is new here is the combination: online gravity wells as the states of a sequential coding
-model, scored by causal code length.
+gravbits is a lean, counting-based member of that family: states found online, each channel
+coded inside its state given its own previous value, scored as exact code length. An ablation
+shows where the strength is: k-means centres in place of the gravity wells score as well
+(0.350 vs 0.340 at cap 64, `docs/BENCHMARKS.md`). The coding model does the work; gravity is
+one good way to find the states.
 
 ## Results (TSB-AD benchmark, VUS-PR, scored by TSB-AD's own code)
 
-Settings were picked on TSB-AD's tuning lists and reported once on the held-out lists. Every
-published method is compared on exactly the same files (`docs/BENCHMARKS.md`).
+Settings were picked on TSB-AD's tuning lists (the well cap `--k-max 8` from a sweep of 8–512)
+and reported on the held-out lists. Every published method is compared on exactly the same
+files (`docs/BENCHMARKS.md`, which also covers the cap sweep and label-free MDL sizing).
 
 | Benchmark | gravbits | Rank | For reference |
 |---|---|---|---|
-| Exathlon (Spark cluster telemetry), held-out half, 14 series | **0.967** | **4 / 34** | CHARM-ZS 0.990 and Time-RCD 0.987 (pretrained); AxonAD 0.971 (GPU-trained transformer); PCA 0.953 |
-| TSB-AD-M, all 180 multichannel series | **0.340** (0.339 with TSB-AD's runner on macOS) | **10 / 34** | above: pretrained CHARM 0.539 and TSPulse, deep AxonAD / StreamVAE / xLSTMAD, matrix-profile MMPAD 0.354 · below: Time-RCD 0.317, CNN 0.313, OmniAnomaly 0.312, PCA 0.310, USAD 0.304, KMeansAD 0.295, IForest 0.203 |
+| Exathlon (Apache Spark cluster telemetry), all 25 series | **0.994** | **1 / 34** | CHARM-ZS 0.988 (pretrained, via an API), AxonAD 0.981 (GPU-trained transformer), PCA 0.949; effectively a tie at the top |
+| TSB-AD-M, all 180 multichannel series | **0.336** (TSB-AD's runner, macOS; 0.336 on Linux) | **10 / 34** | above: pretrained CHARM 0.539 and TSPulse, deep AxonAD / StreamVAE / xLSTMAD, matrix-profile MMPAD 0.354 · below: Time-RCD 0.317, CNN 0.313, OmniAnomaly 0.312, PCA 0.310, USAD 0.304, KMeansAD 0.295, IForest 0.203 |
 | TSB-AD-U, 350 single-channel series (older frozen setting) | 0.296 | 30 / 46 | IForest 0.298 · KMeansAD 0.366 · CHARM 0.678 |
 
 **Where it fits:** multichannel machine and cluster telemetry with a few recurring operating
 states, where anomalies are new *combinations* of readings. Its best datasets are Exathlon
-(Spark, 3rd of 34 on all 25 series), SWaT (water plant, 3rd), PSM (eBay servers, 5th) and the
-NASA spacecraft telemetry sets MSL (8th) and SMAP (9th). It needs no labels, no pretraining
+(Spark, 1st of 34 on all 25 series) and the NASA spacecraft telemetry sets MSL (8th) and SMAP
+(9th). The well cap trades places: at cap 64 it was 3rd on Exathlon but also 3rd on SWaT (water
+plant) and 5th on PSM (eBay servers), which drop to 13th and 20th at cap 8. It needs no labels, no pretraining
 and no GPU (the GPU only speeds up the gravity sums).
 
 **Where it does not fit:**

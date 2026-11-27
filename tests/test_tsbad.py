@@ -9,7 +9,16 @@ import pytest
 
 from gravbits.experiments import auc
 from gravbits.synthetic import joint_anomalies, regimes
-from gravbits.tsbad import HP, compare, file_list, quantize, score, train_length
+from gravbits.tsbad import (
+    HP,
+    compare,
+    file_list,
+    holdout_bits,
+    kmeans,
+    quantize,
+    score,
+    train_length,
+)
 
 REPO = Path.home() / "data/gravbits/repos/TSB-AD"
 DATA = Path.home() / "data/gravbits/tsb-ad/TSB-AD-M/TSB-AD-M"
@@ -113,3 +122,101 @@ def test_cli_demo_shows_trained_mode_finding_the_joint_anomalies(capsys):
     aucs = {line.split()[0]: float(line.split()[1]) for line in out.splitlines()[3:6]}
     assert set(aucs) == {"online", "frozen", "trained"}
     assert aucs["trained"] > 0.9 and aucs["online"] < aucs["trained"], aucs
+
+
+def test_delay_embed_layout_is_causal_and_edge_padded():
+    from gravbits.tsbad import delay_embed
+
+    x = np.arange(10.0)[:, None]
+    e = delay_embed(x, 3, 2)
+    assert e.shape == (10, 3)
+    assert e[5].tolist() == [5.0, 3.0, 1.0]  # x_t, x_t-2, x_t-4: only the past
+    assert e[1].tolist() == [1.0, 0.0, 0.0]  # before the start: the first value
+    assert delay_embed(x, 1, 0) is x  # embed=1 is off
+    with pytest.raises(ValueError, match="lag must be"):
+        delay_embed(x, 3, 0)
+    with pytest.raises(ValueError, match="embed >= 1"):
+        HP(embed=0)
+
+
+def test_delay_embedding_finds_a_shape_anomaly_plain_values_miss():
+    """A flattened peak keeps every value in range, so one channel alone cannot see it;
+    a window of the last cycle (delay embedding) turns it into a new combination."""
+    from gravbits.tsbad import delay_embed
+
+    rng, period, n = np.random.default_rng(0), 60, 2000
+    x = np.sin(2 * np.pi * np.arange(6000) / period)
+    labels = np.zeros(6000, dtype=bool)
+    for lo in (2600, 3800, 5000):
+        x[lo : lo + period] = np.clip(x[lo : lo + period], -1, 0.4)
+        labels[lo : lo + period] = True
+    x = (x + rng.normal(0, 0.05, 6000))[:, None]
+    hp = HP(mode="trained", agg="sum", smooth=20, k_max=32)
+    plain = score(quantize(x, n), n, hp)
+    embedded = score(quantize(delay_embed(x, 4, period // 4), n), n, hp)
+    a_plain, a_embed = auc(plain[n:], labels[n:]), auc(embedded[n:], labels[n:])
+    assert a_embed > 0.9 and a_embed > a_plain + 0.15, (a_plain, a_embed)  # 0.71 vs 0.98 here;
+    # plain varies with the noise draw (0.53 in another), embedded stays near 0.98
+
+
+def test_cluster_ablation_options_are_validated():
+    with pytest.raises(ValueError, match="unknown cluster"):
+        HP(mode="trained", cluster="dbscan")
+    with pytest.raises(ValueError, match="needs mode='trained'"):
+        HP(mode="frozen", cluster="kmeans")
+    with pytest.raises(ValueError, match="kmeans_k"):
+        HP(mode="trained", cluster="recount", kmeans_k=8)
+
+
+def test_fixed_k_kmeans_never_runs_gravity(monkeypatch):
+    import gravbits.online
+
+    data, labels = joint_anomalies()
+    q, test = quantize(data, 1000), slice(1000, None)
+
+    def boom(*a, **k):
+        raise AssertionError("gravity ran")
+
+    monkeypatch.setattr(gravbits.online, "gravity", boom)
+    hp = HP(k_max=16, batch=32, mode="trained", cluster="kmeans", kmeans_k=12)
+    s = score(q, 1000, hp)
+    assert auc(s[test], labels[test]) > 0.9  # k-means states + the coding model alone
+    with pytest.raises(AssertionError, match="gravity ran"):
+        score(q, 1000, HP(k_max=16, batch=32, mode="trained", cluster="kmeans"))
+
+
+def test_kmeans_finds_separated_groups_deterministically():
+    rng = np.random.default_rng(1)
+    pts = np.vstack([rng.normal(m, 1.0, (200, 2)) for m in (0, 50, 100)])
+    c = kmeans(pts, 3)
+    assert sorted(np.rint(c[:, 0] / 50).astype(int).tolist()) == [0, 1, 2]
+    assert np.array_equal(c, kmeans(pts, 3))
+    assert len(kmeans(np.ones((5, 2)), 4)) == 1  # never more centres than distinct points
+    with pytest.raises(ValueError, match="kmeans needs"):
+        kmeans(np.zeros((0, 2)), 3)
+
+
+@pytest.mark.parametrize("cluster", ["recount", "kmeans"])
+def test_ablation_arms_still_detect_joint_anomalies_and_differ_from_gravity(cluster):
+    data, labels = joint_anomalies()
+    q, test = quantize(data, 1000), slice(1000, None)
+    base = score(q, 1000, HP(k_max=16, batch=32, mode="trained"))
+    arm = score(q, 1000, HP(k_max=16, batch=32, mode="trained", cluster=cluster))
+    assert np.isfinite(arm).all() and not np.array_equal(arm, base)  # the swap took effect
+    assert auc(arm[test], labels[test]) > 0.9  # the coding model alone still finds them
+    assert np.array_equal(
+        arm, score(q, 1000, HP(k_max=16, batch=32, mode="trained", cluster=cluster))
+    )
+
+
+def test_holdout_bits_prefers_enough_wells_for_the_states():
+    """MDL: with 40 distinct states, too few wells code new normal rows worse."""
+    rng = np.random.default_rng(4)
+    centres = rng.uniform(20, 235, (40, 6))
+    x = np.rint(centres[rng.integers(0, 40, 6000)] + rng.normal(0, 1.0, (6000, 6)))
+    q = np.clip(x, 0, 255).astype(np.uint8)
+    bits = {k: holdout_bits(q, 6000, HP(k_max=k, batch=64)) for k in (4, 16, 64)}
+    assert bits[64] < bits[16] < bits[4], bits
+    assert holdout_bits(q, 6000, HP(k_max=16)) == bits[16]  # deterministic
+    with pytest.raises(ValueError, match="too short"):
+        holdout_bits(q, 40, HP())

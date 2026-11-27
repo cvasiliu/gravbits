@@ -92,6 +92,17 @@ def main(argv: list[str] | None = None) -> int:
     tb.add_argument("--mode", choices=["online", "frozen", "trained"], default="online")
     tb.add_argument("--agg", choices=["sum", "zsum", "zmax"], default="sum")
     tb.add_argument("--norm", choices=["train", "all"], default="train")
+    tb.add_argument("--embed", type=int, default=1, help="delay embedding: copies per channel")
+    tb.add_argument("--lag", type=int, default=0, help="delay spacing (0: period / embed)")
+    tb.add_argument(
+        "--cluster",
+        choices=["gravity", "recount", "kmeans"],
+        default="gravity",
+        help="ablation (trained mode): keep gravity's wells, recount them, or use k-means",
+    )
+    tb.add_argument(
+        "--kmeans-k", type=int, default=0, help="with --cluster kmeans: fixed k, no gravity"
+    )
     args = ap.parse_args(argv)
     if args.cmd == "score":
         return _score(ap, args)
@@ -190,6 +201,10 @@ def _tsbad(args: argparse.Namespace) -> int:
         mode=args.mode,
         agg=args.agg,
         norm=args.norm,
+        embed=args.embed,
+        lag=args.lag,
+        cluster=args.cluster,
+        kmeans_k=args.kmeans_k,
     )
     names = file_list(args.repo, args.list, args.filter)
     if not names:

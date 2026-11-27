@@ -27,17 +27,32 @@ class WellModel:
     def __init__(self, dim: int) -> None:
         self.dim = dim
         self.trans = np.zeros((0, 0))
-        self.resid = np.zeros((0, dim, BUCKETS, 256))
+        # Residual counts live in fixed storage slots; ``slot[w]`` is well w's slot. Wells are
+        # relabelled (by mass) on every batch, and moving the slot index instead of the
+        # (wells, dim, 16, 256) table removed ~75% of training time (2026-11-27, profile).
+        self.store = np.zeros((0, dim, BUCKETS, 256))
+        self.slot = np.zeros(0, dtype=np.int64)
         self.last = -1  # well of the previous vector, -1 = none yet
         self.last_vec = np.zeros(dim, dtype=np.int64)  # previous vector's bytes
+
+    @property
+    def resid(self) -> np.ndarray:
+        """Residual counts per well, (wells, dim, BUCKETS, 256): a dense copy."""
+        return np.asarray(self.store[self.slot])
+
+    @resid.setter
+    def resid(self, value: np.ndarray) -> None:
+        self.store = np.array(value, dtype=np.float64)
+        self.slot = np.arange(len(self.store), dtype=np.int64)
 
     def _resid_p(self, w: np.ndarray, d: np.ndarray, ctx: np.ndarray) -> np.ndarray:
         """Residual distributions over 256 values for (well, dim, prev-bucket) triples:
         the bucket's counts backed off Witten-Bell style to the well's own residual
         distribution (KT), so a rarely seen bucket never falls back to uniform noise."""
-        marg = self.resid[w, d].sum(axis=-2)  # (..., 256) over all buckets
+        sw = self.slot[w]
+        marg = self.store[sw, d].sum(axis=-2)  # (..., 256) over all buckets
         p_marg = (marg + A_KT) / (marg.sum(axis=-1, keepdims=True) + A_KT * 256)
-        c = self.resid[w, d, ctx]
+        c = self.store[sw, d, ctx]
         tot = c.sum(axis=-1, keepdims=True)
         distinct = np.count_nonzero(c, axis=-1)[..., None]
         blended = (c + distinct * p_marg) / np.maximum(tot + distinct, 1e-300)
@@ -77,7 +92,8 @@ class WellModel:
         np.add.at(self.trans, (prev[ok], idx[ok]), 1)
         r, ctx = self._residual(x, centres, idx), self._ctx(x)
         dims = np.broadcast_to(np.arange(self.dim), r.shape)
-        np.add.at(self.resid, (np.broadcast_to(idx[:, None], r.shape), dims, ctx, r), 1)
+        sw = np.broadcast_to(self.slot[idx][:, None], r.shape)
+        np.add.at(self.store, (sw, dims, ctx, r), 1)
         self.last = int(idx[-1])
         self.last_vec = x[-1].astype(np.int64)
 
@@ -85,23 +101,47 @@ class WellModel:
         """Carry counts through merges (-> same target) and pruning (-> -1, dropped)."""
         old = len(self.trans)
         m = np.asarray(old_to_new[:old], dtype=np.int64)
-        trans, resid = np.zeros((n_new, n_new)), np.zeros((n_new, self.dim, BUCKETS, 256))
+        trans = np.zeros((n_new, n_new))
         ii, jj = np.nonzero(self.trans)
         ok = (m[ii] >= 0) & (m[jj] >= 0)
         np.add.at(trans, (m[ii[ok]], m[jj[ok]]), self.trans[ii[ok], jj[ok]])
         rows = np.flatnonzero(m >= 0)
         _, first = np.unique(m[rows], return_index=True)
-        resid[m[rows[first]]] = self.resid[rows[first]]  # one copy per surviving well
-        for r in np.delete(rows, first):  # the few wells merged into another
-            resid[m[r]] += self.resid[r]
-        self.trans, self.resid = trans, resid
+        slot = np.full(n_new, -1, dtype=np.int64)
+        slot[m[rows[first]]] = self.slot[rows[first]]  # each surviving well keeps its slot
+        for r in np.delete(rows, first):  # the few wells merged into another: same order of
+            self.store[slot[m[r]]] += self.store[self.slot[r]]  # additions as the dense copy
+        used = np.zeros(len(self.store), dtype=bool)
+        used[slot[slot >= 0]] = True
+        freed = np.flatnonzero(~used)
+        self.store[np.intersect1d(freed, self.slot)] = 0.0  # pruned or merged away: wipe
+        empty = np.flatnonzero(slot < 0)  # new labels no old well maps to: fresh slots
+        slot[empty[: len(freed)]] = freed[: len(empty)]
+        if len(empty) > len(freed):  # more wells than slots: append zeroed ones
+            extra = len(empty) - len(freed)
+            start = len(self.store)
+            self.store = np.concatenate([self.store, np.zeros((extra, *self.store.shape[1:]))])
+            slot[empty[len(freed) :]] = np.arange(start, start + extra)
+        self.trans, self.slot = trans, slot
         self.last = int(m[self.last]) if 0 <= self.last < old else -1
+
+    def _new_slots(self, n: int) -> np.ndarray:
+        """``n`` zeroed slots: unused ones first, then the store grows (doubling)."""
+        used = np.zeros(len(self.store), dtype=bool)
+        used[self.slot[self.slot >= 0]] = True
+        free = np.flatnonzero(~used)
+        if len(free) < n:
+            grow = max(n - len(free), len(self.store))
+            start = len(self.store)
+            self.store = np.concatenate([self.store, np.zeros((grow, *self.store.shape[1:]))])
+            free = np.concatenate([free, np.arange(start, start + grow)])
+        return free[:n]
 
     def _grow(self, n: int) -> None:
         k = len(self.trans)
         if n > k:
             self.trans = np.pad(self.trans, ((0, n - k), (0, n - k)))
-            self.resid = np.pad(self.resid, ((0, n - k), (0, 0), (0, 0), (0, 0)))
+            self.slot = np.concatenate([self.slot, self._new_slots(n - k)])
 
     def sample(self, n: int, centres: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         """Order-1 generation: walk the learned well-to-well transitions, then render."""

@@ -22,6 +22,8 @@ from pathlib import Path
 import numpy as np
 
 from gravbits.backend import Backend, CpuBackend
+from gravbits.codelength import WellModel
+from gravbits.gravity import nearest
 from gravbits.online import OnlineGravity
 
 
@@ -39,6 +41,15 @@ class HP:
     agg: str = "sum"  # "sum": total bits; "zsum"/"zmax": per-channel bits, z-scored on train
     norm: str = "train"  # byte scale from the train part, or "all": the whole series (as the
     #                      benchmark's own baselines z-score), so test drift is not clipped
+    embed: int = 1  # delay embedding: each step becomes [x_t, x_t-lag, ..., x_t-(embed-1)lag]
+    lag: int = 0  # spacing of the delayed copies; 0 = the series' period / embed (TSB-AD's
+    #               own period estimate), so the window spans about one cycle
+    cluster: str = "gravity"  # ablation, "trained" mode only: "recount" keeps gravity's final
+    #                           wells but recounts the coding statistics with them fixed;
+    #                           "kmeans" swaps them for k-means++ centres (as many as gravity
+    #                           found) and recounts, so only where the wells sit differs
+    kmeans_k: int = 0  # with cluster="kmeans": a fixed number of centres, and gravity is not
+    #                    run at all (0 = as many as gravity found)
 
     def __post_init__(self) -> None:
         modes, aggs = ("online", "frozen", "trained"), ("sum", "zsum", "zmax")
@@ -46,6 +57,14 @@ class HP:
             raise ValueError(f"unknown mode/agg: {self.mode!r}, {self.agg!r}")
         if self.norm not in ("train", "all"):
             raise ValueError(f"unknown norm: {self.norm!r}")
+        if self.embed < 1 or self.lag < 0:
+            raise ValueError(f"need embed >= 1 and lag >= 0, got {self.embed}, {self.lag}")
+        if self.cluster not in ("gravity", "recount", "kmeans"):
+            raise ValueError(f"unknown cluster: {self.cluster!r}")
+        if self.cluster != "gravity" and self.mode != "trained":
+            raise ValueError(f"cluster={self.cluster!r} needs mode='trained'")
+        if self.kmeans_k < 0 or (self.kmeans_k and self.cluster != "kmeans"):
+            raise ValueError(f"kmeans_k={self.kmeans_k} needs cluster='kmeans' and k >= 1")
 
     def tag(self) -> str:
         return "_".join(f"{k}{v}" for k, v in asdict(self).items())
@@ -91,6 +110,20 @@ def quantize(data: np.ndarray, n_train: int, clip: float = 4.0) -> np.ndarray:
     return np.rint((np.clip(z, -clip, clip) + clip) / (2 * clip) * 255).astype(np.uint8)
 
 
+def delay_embed(data: np.ndarray, embed: int, lag: int) -> np.ndarray:
+    """(T, C) -> (T, C * embed): every channel plus ``embed - 1`` delayed copies of it, so one
+    time step carries a short window of its recent past. The first rows reuse the first value
+    (edge padding), so the length stays T and step t only sees steps <= t."""
+    if embed == 1:
+        return data
+    if lag < 1:
+        raise ValueError(f"lag must be >= 1 when embedding, got {lag}")
+    pad = (embed - 1) * lag
+    x = np.concatenate([np.repeat(data[:1], pad, axis=0), data])
+    T = len(data)
+    return np.concatenate([x[pad - j * lag : pad - j * lag + T] for j in range(embed)], axis=1)
+
+
 def score(q: np.ndarray, n_train: int, hp: HP, backend: Backend | None = None) -> np.ndarray:
     """Per-step anomaly score of byte vectors ``q`` (T, C) in one causal pass: each batch is
     coded before the model learns from it (in ``frozen`` mode, only train batches teach)."""
@@ -103,8 +136,10 @@ def score(q: np.ndarray, n_train: int, hp: HP, backend: Backend | None = None) -
     )
     parts = []
     if hp.mode == "trained":  # pass 1: learn the train part; pass 2 (below) only scores
-        for lo in range(0, n_train, hp.batch):
+        for lo in range(0, n_train if not hp.kmeans_k else 0, hp.batch):
             model.step(q[lo : min(lo + hp.batch, n_train)])
+        if hp.cluster != "gravity":
+            refit(model, q[:n_train], hp)
         model.model.last, model.model.last_vec = -1, np.zeros(q.shape[1], dtype=np.int64)
     for lo in range(0, len(q), hp.batch):
         if hp.mode == "trained":
@@ -131,6 +166,64 @@ def score(q: np.ndarray, n_train: int, hp: HP, backend: Backend | None = None) -
     return s
 
 
+def holdout_bits(q: np.ndarray, n_train: int, hp: HP, frac: float = 0.2) -> float:
+    """Mean code length (bits per row) of the last ``frac`` of the train part, under a model
+    learned on the rest of it: how well this setting predicts *new normal* data. No labels;
+    the smallest value is the minimum-description-length choice of settings such as k_max."""
+    fit = int(n_train * (1 - frac))
+    if fit < hp.batch or n_train - fit < 1:
+        raise ValueError(f"train part too short for a holdout: {n_train} rows")
+    model = OnlineGravity(q.shape[1], k_max=hp.k_max, softening=hp.softening, screen=hp.screen)
+    for lo in range(0, fit, hp.batch):
+        model.step(q[lo : min(lo + hp.batch, fit)])
+    bits = []
+    for lo in range(fit, n_train, hp.batch):  # frozen: code, then advance the context only
+        b = q[lo : min(lo + hp.batch, n_train)]
+        bits.append(model.code(b))
+        model.follow(b)
+    return float(np.concatenate(bits).mean())
+
+
+def kmeans(points: np.ndarray, k: int, seed: int = 0, iters: int = 30) -> np.ndarray:
+    """Lloyd's k-means with k-means++ seeding; deterministic for a seed. An emptied cluster
+    keeps its centre. Returns (min(k, distinct points), D) float64 centres."""
+    pts = np.unique(np.asarray(points, dtype=np.float64), axis=0)
+    if len(pts) == 0 or k < 1:
+        raise ValueError(f"kmeans needs points and k >= 1, got {len(pts)} points, k={k}")
+    rng = np.random.default_rng(seed)
+    centres = [pts[rng.integers(len(pts))]]
+    d2 = ((pts - centres[0]) ** 2).sum(axis=1)
+    for _ in range(min(k, len(pts)) - 1):
+        nxt = pts[rng.choice(len(pts), p=d2 / d2.sum())]
+        centres.append(nxt)
+        d2 = np.minimum(d2, ((pts - nxt) ** 2).sum(axis=1))
+    c = np.array(centres)
+    x = np.asarray(points, dtype=np.float64)
+    for _ in range(iters):
+        idx = nearest(x, c)
+        sums = np.zeros_like(c)
+        np.add.at(sums, idx, x)
+        n = np.bincount(idx, minlength=len(c))
+        new = c.copy()
+        new[n > 0] = sums[n > 0] / n[n > 0, None]
+        if np.array_equal(new, c):
+            break
+        c = new
+    return c
+
+
+def refit(model: OnlineGravity, train: np.ndarray, hp: HP) -> None:
+    """Ablation: fix the wells (gravity's, or k-means with the same count) and recount the
+    transition and residual statistics over the train part, batch by batch as in training."""
+    x = np.asarray(train, dtype=np.float64)
+    if hp.cluster == "kmeans":
+        model.centres = kmeans(x, hp.kmeans_k or len(model.centres))
+    model.model = WellModel(model.dim)
+    for lo in range(0, len(x), hp.batch):
+        b = x[lo : lo + hp.batch]
+        model.model.update(b, model.centres, nearest(b, model.centres))
+
+
 def evaluate_file(path: Path, repo: Path, hp: HP, backend: Backend | None = None) -> dict:
     """Score one TSB-AD file and grade it with TSB-AD's metrics (oracle threshold, as the
     benchmark's own runner does)."""
@@ -138,6 +231,8 @@ def evaluate_file(path: Path, repo: Path, hp: HP, backend: Backend | None = None
     data, labels, n_train = load(path)
     window = find_length_rank(data[:, 0].reshape(-1, 1), rank=1)
     t0 = time.monotonic()
+    lag = hp.lag or max(1, int(window) // hp.embed)
+    data = delay_embed(data, hp.embed, lag)
     q = quantize(data, n_train if hp.norm == "train" else len(data), hp.clip)
     s = score(q, n_train, hp, backend)
     seconds = time.monotonic() - t0
