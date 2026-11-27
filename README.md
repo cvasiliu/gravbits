@@ -13,6 +13,9 @@ uv run gravbits tsbad --repo <TSB-AD checkout> --data <TSB-AD-M folder> --list T
 
 ## How it works
 
+In short below; every step, with the function that does it, is in
+[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md).
+
 1. **Bytes.** Each channel is z-scored and mapped onto 0..255, so one time step becomes a
    point in a C-dimensional byte cube.
 2. **Gravity wells.** Points attract each other with a softened, Yukawa-screened gravity, and
@@ -67,7 +70,7 @@ published method is compared on exactly the same files (`docs/BENCHMARKS.md`).
 | Benchmark | gravbits | Rank | For reference |
 |---|---|---|---|
 | Exathlon (Spark cluster telemetry), held-out half, 14 series | **0.967** | **4 / 34** | CHARM-ZS 0.990 and Time-RCD 0.987 (pretrained); AxonAD 0.971 (GPU-trained transformer); PCA 0.953 |
-| TSB-AD-M, all 180 multichannel series | **0.340** | **10 / 34** | above: pretrained CHARM 0.539 and TSPulse, deep AxonAD / StreamVAE / xLSTMAD, matrix-profile MMPAD 0.354 · below: Time-RCD 0.317, CNN 0.313, OmniAnomaly 0.312, PCA 0.310, USAD 0.304, KMeansAD 0.295, IForest 0.203 |
+| TSB-AD-M, all 180 multichannel series | **0.340** (0.339 with TSB-AD's runner on macOS) | **10 / 34** | above: pretrained CHARM 0.539 and TSPulse, deep AxonAD / StreamVAE / xLSTMAD, matrix-profile MMPAD 0.354 · below: Time-RCD 0.317, CNN 0.313, OmniAnomaly 0.312, PCA 0.310, USAD 0.304, KMeansAD 0.295, IForest 0.203 |
 | TSB-AD-U, 350 single-channel series (older frozen setting) | 0.296 | 30 / 46 | IForest 0.298 · KMeansAD 0.366 · CHARM 0.678 |
 
 **Where it fits:** multichannel machine and cluster telemetry with a few recurring operating
@@ -166,6 +169,7 @@ Settings grid: `scripts/tsbad_grid.sh`, then `scripts/tsbad_best.py`.
 | `scripts/` | data download, settings grid and picker, the compression experiment |
 | `bench/` | the grouped Exathlon dev/test split |
 | `results/` | every per-series result behind the numbers above |
+| `docs/HOW_IT_WORKS.md` | step by step from a csv row to an alert, with the functions called |
 | `docs/BENCHMARKS.md`, `docs/SOURCES.md` | the full benchmark write-up, and related work with links |
 
 ## License

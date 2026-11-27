@@ -121,6 +121,20 @@ CATSv2 33rd.
 deep-learning baselines. It is behind pretrained models, three newer deep networks and one
 matrix-profile method. It still needs no labels, no pretraining and no GPU.
 
+### TSB-AD submission check: reproducibility (2026-11-27)
+
+TSB-AD's own `Run_Detector_M.py`, run with the `GravBits` model on a laptop (macOS), gives a mean
+VUS-PR of **0.3392** on the 180 series. My harness on the K80 server's CPUs gave 0.3395. The
+rank is the same, 10th of 34.
+- 47 series differ by more than 1e-6, 23 up and 24 down, at most ±0.031 (SMAP, MITDB, MSL,
+  TAO).
+- **Cause:** VUS-PR's sensitivity to last-bit differences in the scores. On SMAP id 26 the two
+  score arrays agree to 1.1e-16 (sklearn's MinMaxScaler vs a manual min-max), but VUS-PR is
+  0.1440 vs 0.1212. Smoothed scores with long flat stretches sit on VUS's threshold grid.
+  The Linux/macOS differences have the same last-bit origin.
+- **Reproducibility:** the runner reproduces itself exactly on one machine, and the BLAS
+  thread count does not change the scores. The submission discloses this.
+
 ### Compression of real telemetry (SMD test, 28 machines, 708,420 steps × 38 metrics)
 
 Each metric becomes one byte per step (`rint(x * 255)`), and all figures are lossless bits
