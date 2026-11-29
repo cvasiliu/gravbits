@@ -1,4 +1,7 @@
 # Lint / format / type gate. Run: uvx pre-commit run --all-files
+# results/ holds benchmark outputs exactly as their tools wrote them (CRLF, trailing spaces),
+# so no hook may rewrite them.
+exclude: ^results/
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks

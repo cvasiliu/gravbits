@@ -55,6 +55,9 @@ class Detector:
     _model: OnlineGravity | None = field(init=False, default=None, repr=False)
     _ref: np.ndarray = field(init=False, repr=False)  # per-channel (mean, std) of train bits
     _tail: np.ndarray = field(init=False, repr=False)  # last smooth-1 raw scores
+    # smoothed scores of the held-out calibration rows (after fit; not saved), so a caller can
+    # set its own threshold on post-processed scores (ESA-ADB's rolling-baseline check)
+    calib_score: np.ndarray = field(init=False, repr=False)
 
     def to_bytes(self, x: np.ndarray) -> np.ndarray:
         z = (x - self.mu) / self.sd
@@ -86,7 +89,7 @@ class Detector:
         self._tail = np.zeros(0)
         bits = self._bits(q[n_fit:])  # held out: scored by the finished, frozen model
         self._ref = np.stack([bits[:, 1:].mean(axis=0), bits[:, 1:].std(axis=0)])
-        s = self._smooth(bits.sum(axis=1))
+        s = self.calib_score = self._smooth(bits.sum(axis=1))
         self.threshold = float(np.quantile(s[self.smooth - 1 :], self.quantile))
         return self
 

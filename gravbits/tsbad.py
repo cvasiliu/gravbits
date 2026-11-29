@@ -50,6 +50,9 @@ class HP:
     #                           found) and recounts, so only where the wells sit differs
     kmeans_k: int = 0  # with cluster="kmeans": a fixed number of centres, and gravity is not
     #                    run at all (0 = as many as gravity found)
+    baseline: int = 0  # rolling baseline: subtract the median score of the previous `baseline`
+    #                    steps (rolling_baseline), so a lasting change of regime stops counting
+    #                    as surprise; 0 = off, the fixed reference learned on the train part
 
     def __post_init__(self) -> None:
         modes, aggs = ("online", "frozen", "trained"), ("sum", "zsum", "zmax")
@@ -63,6 +66,8 @@ class HP:
             raise ValueError(f"unknown cluster: {self.cluster!r}")
         if self.cluster != "gravity" and self.mode != "trained":
             raise ValueError(f"cluster={self.cluster!r} needs mode='trained'")
+        if self.baseline < 0:
+            raise ValueError(f"need baseline >= 0 steps, got {self.baseline}")
         if self.kmeans_k < 0 or (self.kmeans_k and self.cluster != "kmeans"):
             raise ValueError(f"kmeans_k={self.kmeans_k} needs cluster='kmeans' and k >= 1")
 
@@ -160,10 +165,33 @@ def score(q: np.ndarray, n_train: int, hp: HP, backend: Backend | None = None) -
         ref = bits[min(hp.batch, n_train // 2) : n_train]
         z = (bits - ref.mean(axis=0)) / np.maximum(ref.std(axis=0), 1e-6)
         s = z.sum(axis=1) if hp.agg == "zsum" else z.max(axis=1)
+    if hp.baseline:
+        s = s - rolling_baseline(s, hp.baseline)
     if hp.smooth > 1:
         pad = np.pad(s, (hp.smooth // 2, hp.smooth - 1 - hp.smooth // 2), mode="edge")
         s = np.convolve(pad, np.ones(hp.smooth) / hp.smooth, mode="valid")
     return s
+
+
+def rolling_baseline(s: np.ndarray, window: int, updates: int = 16) -> np.ndarray:
+    """Causal level of ``s``: at step t, the median of the up to ``window`` steps before t.
+    Recomputed every ``window // updates`` steps (from the complete trailing window, so each
+    update costs one median, not one per step); exact per step during the first update
+    interval, where less history exists. The first step's level is its own value."""
+    s = np.asarray(s, dtype=np.float64)
+    if window < 1:
+        raise ValueError(f"window must be >= 1, got {window}")
+    out = np.empty(len(s))
+    if not len(s):
+        return out
+    every = max(1, window // updates)
+    head = min(every, len(s))
+    out[0] = s[0]
+    for t in range(1, head):
+        out[t] = np.median(s[max(0, t - window) : t])
+    for lo in range(head, len(s), every):
+        out[lo : lo + every] = np.median(s[max(0, lo - window) : lo])
+    return out
 
 
 def holdout_bits(q: np.ndarray, n_train: int, hp: HP, frac: float = 0.2) -> float:

@@ -100,6 +100,29 @@ and no GPU (the GPU only speeds up the gravity sums).
 
 The pretrained 2025–26 detectors lead the full benchmark by a wide margin.
 
+## Results on application datasets (2026-11-29)
+
+The same setting (cap 8), unchanged, on 12 more datasets against the methods each benchmark
+already uses, scored by each benchmark's own code. Full analysis:
+[`docs/RESULTS_ANALYSIS.md`](docs/RESULTS_ANALYSIS.md); every row: `docs/RESULTS_TABLE.md`.
+
+| Dataset | Application | gravbits | Rank | Best other |
+|---|---|---|---|---|
+| SKAB | water-pump testbed | **0.918** | **1 / 12** | IForest 0.542 |
+| BATADAL | city water network, attacks | **0.872** | **1 / 15** | LSTMAD 0.605 |
+| TEP | chemical plant faults | **0.944** | **1 / 14** | PCA 0.867 |
+| CARE | wind-turbine SCADA | **0.072** | **1 / 12** | CNN 0.071 (tie) |
+| ESA-ADB Mission2, 47 channels | satellite telemetry | **0.093** | **1 / 11** | PCC 0.079 |
+| ADBench smtp | network intrusion | **0.939** | **1 / 6** | COPOD 0.927 |
+| ASD | application servers | 0.150 | 2 / 15 | KMeansAD 0.157 |
+| ESA-ADB Mission1, 58 channels | satellite telemetry | 0.004 | 4 / 10 | Telemanom-ESA-Pruned 0.061 |
+| HAI | power-plant control, attacks | 0.028 | 5 / 6 | USAD 0.238 |
+| ADBench http, backdoor, fraud | intrusion, card fraud | 0.258, 0.351, 0.952 | last | IForest 0.999, COPOD 0.786, PCA 0.959 |
+
+VUS-PR (TSB-AD harness rows), event-wise F0.5 (ESA-ADB), ROC-AUC (ADBench). One run each
+(ADBench: 3 seeds). It wins where many channels move together through a few operating states;
+it loses on tabular records whose anomalies are one extreme feature, and on HAI's slow attacks.
+
 ## Use it on your own telemetry
 
 1. **Export your metrics** as a csv: one row per time step at a fixed interval, one column
@@ -181,6 +204,7 @@ Settings grid: `scripts/tsbad_grid.sh`, then `scripts/tsbad_best.py`.
 | `results/` | every per-series result behind the numbers above |
 | `docs/HOW_IT_WORKS.md` | step by step from a csv row to an alert, with the functions called |
 | `docs/BENCHMARKS.md`, `docs/SOURCES.md` | the full benchmark write-up, and related work with links |
+| `docs/RESULTS_ANALYSIS.md`, `docs/RESULTS_TABLE.md` | the application-dataset results: analysis, and every row with its comparison set |
 
 ## License
 

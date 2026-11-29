@@ -103,6 +103,12 @@ def main(argv: list[str] | None = None) -> int:
     tb.add_argument(
         "--kmeans-k", type=int, default=0, help="with --cluster kmeans: fixed k, no gravity"
     )
+    tb.add_argument(
+        "--baseline",
+        type=int,
+        default=0,
+        help="subtract the median score of the previous N steps (0: fixed train reference)",
+    )
     args = ap.parse_args(argv)
     if args.cmd == "score":
         return _score(ap, args)
@@ -205,6 +211,7 @@ def _tsbad(args: argparse.Namespace) -> int:
         lag=args.lag,
         cluster=args.cluster,
         kmeans_k=args.kmeans_k,
+        baseline=args.baseline,
     )
     names = file_list(args.repo, args.list, args.filter)
     if not names:
